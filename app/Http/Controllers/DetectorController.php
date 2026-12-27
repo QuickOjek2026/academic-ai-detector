@@ -72,7 +72,13 @@ class DetectorController extends Controller
         $reportUuid = (string) Str::uuid();
         $excludedSpec = trim((string) $request->input('excluded_pages', ''));
         $excludedPages = $extractor->parseExcludedPages($excludedSpec);
-        $extractMeta = ['total_pages' => 0, 'excluded_pages' => [], 'included_pages' => []];
+        $extractMeta = [
+            'total_pages' => 0,
+            'excluded_pages' => [],
+            'included_pages' => [],
+            'excluded_ranges' => '',
+            'included_ranges' => '',
+        ];
 
         if ($request->hasFile('document')) {
             $file = $request->file('document');
@@ -102,11 +108,11 @@ class DetectorController extends Controller
         // Layer 1: Academic AI Detector (Stylometry + ID/EN Cliché + Anti-Humanizer)
         $layer1 = $academicDetector->analyze($text);
 
-        // Layer 2: Gemini Qualitative Forensic Audit (when GEMINI_API_KEY is configured)
+        // Layer 2: Gemini Qualitative Forensic Audit (ONLY on included pages, never excluded pages)
         $geminiCfg = $this->getGeminiConfig($request);
         $geminiKey = $geminiCfg['api_key'];
         $geminiModel = $geminiCfg['model'];
-        $layer2 = $geminiForensic->analyze($layer1['paragraphs'], $geminiKey, $geminiModel);
+        $layer2 = $geminiForensic->analyze($layer1['paragraphs'], $geminiKey, $geminiModel, $extractMeta);
 
         // Merge Layer 1 + Layer 2 into 2 clean categories:
         // 1. Full AI (Red) — source_id = 1
@@ -226,6 +232,9 @@ class DetectorController extends Controller
                     'total_pages' => $extractMeta['total_pages'],
                     'excluded_pages_list' => $extractMeta['excluded_pages'],
                     'included_pages_count' => count($extractMeta['included_pages']),
+                    'excluded_pages_count' => count($extractMeta['excluded_pages']),
+                    'included_pages_ranges' => $extractMeta['included_ranges'] ?? '',
+                    'excluded_pages_ranges' => $extractMeta['excluded_ranges'] ?? '',
                     'gemini_status' => $layer2Status,
                     'gemini_model' => $layer2['model'] ?? $geminiModel,
                 ],

@@ -91,6 +91,11 @@ class DetectorTest extends TestCase
         $this->assertSame([1, 5, 6], $extractor->parseExcludedPages('1,5,6'));
         $this->assertSame([1, 4, 5, 6, 7, 10], $extractor->parseExcludedPages('1,4-7,10'));
         $this->assertSame([1, 2, 3, 10], $extractor->parseExcludedPages(' 1-3 , 10 '));
+        $this->assertSame([16, 17, 18, 19, 20], $extractor->parseExcludedPages('16-20'));
+
+        $included = array_values(array_diff(range(1, 30), $extractor->parseExcludedPages('16-20')));
+        $this->assertSame('1-15, 21-30', $extractor->formatPageRanges($included));
+        $this->assertSame('16-20', $extractor->formatPageRanges([16, 17, 18, 19, 20]));
     }
 
     public function test_gemini_layer2_merges_forensic_score_and_highlights(): void

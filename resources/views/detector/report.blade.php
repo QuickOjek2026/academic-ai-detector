@@ -570,11 +570,11 @@
     </div>
 
     @if(!empty($excludedPagesList))
-      <div style="margin-top:12px;padding:8px 10px;background:#fefce8;border:1px solid #fde047;border-radius:6px;font-size:0.76rem;color:#854d0e;">
-        <strong>Halaman Dikecualikan (tidak dihitung %):</strong> Hal. {{ implode(', ', $excludedPagesList) }}
-        @if(!empty($engineMeta['total_pages']))
-          ({{ $engineMeta['included_pages_count'] ?? '?' }} dari {{ $engineMeta['total_pages'] }} hal. dianalisis)
+      <div style="margin-top:12px;padding:10px 12px;background:#fefce8;border:1px solid #fde047;border-radius:6px;font-size:0.76rem;color:#854d0e;line-height:1.5;">
+        @if(!empty($engineMeta['included_pages_ranges']))
+          <div><strong>Basis Hitungan % (100%):</strong> Hal. {{ $engineMeta['included_pages_ranges'] }} ({{ $engineMeta['included_pages_count'] ?? '?' }} dari {{ $engineMeta['total_pages'] ?? '?' }} hal.)</div>
         @endif
+        <div><strong>Halaman Dikecualikan (tidak masuk % &amp; bukan Non-AI):</strong> Hal. {{ !empty($engineMeta['excluded_pages_ranges']) ? $engineMeta['excluded_pages_ranges'] : implode(', ', $excludedPagesList) }} ({{ count($excludedPagesList) }} hal.)</div>
       </div>
     @endif
   </aside>

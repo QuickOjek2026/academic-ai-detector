@@ -25,7 +25,7 @@ class GeminiForensicService
         'gemini-flash-lite-latest',
     ];
 
-    public function analyze(array $paragraphs, string $apiKey, ?string $model = null): array
+    public function analyze(array $paragraphs, string $apiKey, ?string $model = null, array $pageMeta = []): array
     {
         $apiKey = trim($apiKey);
         if ($apiKey === '') {
@@ -39,29 +39,52 @@ class GeminiForensicService
 
         $modelsToTry = array_values(array_unique(array_merge([$primaryModel], self::FALLBACK_MODELS)));
 
-        // Collect narrative paragraphs (word_count >= 18) with their original index
-        $candidates = [];
-        $charBudget = 0;
+        // Collect ALL narrative paragraphs (word_count >= 18) across ALL included pages (1-15, 21-end, etc.)
+        // Budget raised to 150,000 chars so pages after excluded ranges are NEVER truncated.
+        $allEligible = [];
         foreach ($paragraphs as $p) {
             if (($p['word_count'] ?? 0) < 18) {
                 continue;
             }
-            $snippet = mb_substr($p['text'], 0, 900);
-            if ($charBudget + mb_strlen($snippet) > 36000) {
-                break;
-            }
-            $candidates[] = "[P{$p['index']}] {$snippet}";
-            $charBudget += mb_strlen($snippet);
+            $allEligible[] = "[P{$p['index']}] " . mb_substr($p['text'], 0, 1200);
         }
 
-        if (empty($candidates)) {
+        if (empty($allEligible)) {
             return ['status' => 'skipped', 'note' => 'Tidak ada paragraf narasi yang cukup panjang untuk audit LLM.'];
+        }
+
+        $maxChars = 150000;
+        $candidates = [];
+        $totalChars = array_sum(array_map('mb_strlen', $allEligible));
+        if ($totalChars <= $maxChars) {
+            $candidates = $allEligible;
+        } else {
+            // Evenly sample across the entire included document (start, middle, end) so late pages are included
+            $count = count($allEligible);
+            $step = max(1, (int) ceil($totalChars / $maxChars));
+            $charBudget = 0;
+            for ($i = 0; $i < $count; $i += $step) {
+                $len = mb_strlen($allEligible[$i]);
+                if ($charBudget + $len > $maxChars) {
+                    break;
+                }
+                $candidates[] = $allEligible[$i];
+                $charBudget += $len;
+            }
         }
 
         $joinedText = implode("\n\n", $candidates);
 
+        $pageScopeNote = '';
+        if (!empty($pageMeta['excluded_ranges']) && !empty($pageMeta['included_ranges'])) {
+            $incCount = count($pageMeta['included_pages'] ?? []);
+            $excCount = count($pageMeta['excluded_pages'] ?? []);
+            $totPages = (int) ($pageMeta['total_pages'] ?? ($incCount + $excCount));
+            $pageScopeNote = "\n\nCAKUPAN HALAMAN (WAJIB DIPATUHI): Dari total {$totPages} halaman PDF, {$excCount} halaman ({$pageMeta['excluded_ranges']}) DIKECUALIKAN dan sudah dibuang sepenuhnya. Teks di bawah ini HANYA berisi {$incCount} halaman yang dianalisis (Hal. {$pageMeta['included_ranges']}). Hitung persentase ai_pure_pct dan ai_humanized_pct HANYA dari {$incCount} halaman yang dikirim ini (total basis = 100%). Halaman yang dikecualikan TIDAK masuk perhitungan dan TIDAK boleh dianggap sebagai Non-AI.";
+        }
+
         // Deterministic content-hash cache: identical document + excluded pages ALWAYS returns consistent result
-        $cacheKey = 'gemini_cache/' . hash('sha256', $joinedText) . '.json';
+        $cacheKey = 'gemini_cache/v2_' . hash('sha256', $joinedText . '|' . $pageScopeNote) . '.json';
         try {
             if (Storage::disk('local')->exists($cacheKey)) {
                 $cached = json_decode(Storage::disk('local')->get($cacheKey), true);
@@ -86,11 +109,11 @@ Rubrik Kalibrasi Skor Wajib (agar stabil & konsisten):
 - 46%–70%: Campuran signifikan antara AI murni dan AI-humanized.
 - 71%–95%: Dominan dibuat AI atau diproses AI-humanizer secara sistematis di hampir seluruh bab.
 
-Keluarkan HANYA JSON valid dengan skema persis berikut (pastikan ai_pure_pct + ai_humanized_pct <= 100, keduanya saling terpisah dan jumlahnya adalah persentase total AI):
+Keluarkan HANYA JSON valid dengan skema persis berikut (pastikan ai_pure_pct + ai_humanized_pct <= 100, keduanya saling terpisah dan jumlahnya adalah persentase total AI; basis 100% HANYA dari paragraf yang dikirim di bawah ini):
 {
   "ai_pure_pct": <integer 0-100, persentase porsi dokumen yang Full AI / AI murni>,
   "ai_humanized_pct": <integer 0-100, persentase porsi dokumen yang AI Humanizer / parafrase AI>,
-  "overall_ai_score": <integer 0-100, sama dengan ai_pure_pct + ai_humanized_pct>,
+  "overall_ai_score": <integer 0-100, WAJIB sama dengan ai_pure_pct + ai_humanized_pct>,
   "summary": "<ringkasan forensik 1-2 kalimat dalam bahasa Indonesia>",
   "flagged_paragraphs": [
     {
@@ -112,7 +135,7 @@ PROMPT;
             try {
                 $resp = Http::timeout(60)->post($endpoint, [
                     'systemInstruction' => [
-                        'parts' => [['text' => $systemPrompt]],
+                        'parts' => [['text' => $systemPrompt . $pageScopeNote]],
                     ],
                     'contents' => [
                         [

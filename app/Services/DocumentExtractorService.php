@@ -50,9 +50,38 @@ class DocumentExtractorService
     }
 
     /**
+     * Format sorted page numbers into compact ranges, e.g. [1..15, 21..30] => "1-15, 21-30".
+     */
+    public function formatPageRanges(array $pages): string
+    {
+        if (empty($pages)) {
+            return '';
+        }
+        $pages = array_values(array_unique(array_map('intval', $pages)));
+        sort($pages);
+
+        $ranges = [];
+        $start = $pages[0];
+        $prev = $pages[0];
+
+        for ($i = 1, $n = count($pages); $i < $n; $i++) {
+            if ($pages[$i] === $prev + 1) {
+                $prev = $pages[$i];
+            } else {
+                $ranges[] = ($start === $prev) ? (string) $start : "{$start}-{$prev}";
+                $start = $pages[$i];
+                $prev = $pages[$i];
+            }
+        }
+        $ranges[] = ($start === $prev) ? (string) $start : "{$start}-{$prev}";
+
+        return implode(', ', $ranges);
+    }
+
+    /**
      * Extract text from PDF, DOCX, TXT, MD while optionally excluding specific PDF page numbers.
      *
-     * @return array{text: string, total_pages: int, excluded_pages: int[], included_pages: int[]}
+     * @return array{text: string, total_pages: int, excluded_pages: int[], included_pages: int[], excluded_ranges: string, included_ranges: string}
      */
     public function extractWithMeta(UploadedFile $file, array $excludedPages = []): array
     {
@@ -88,6 +117,8 @@ class DocumentExtractorService
                 'total_pages' => $totalPages,
                 'excluded_pages' => $actualExcluded,
                 'included_pages' => $includedPages,
+                'excluded_ranges' => $this->formatPageRanges($actualExcluded),
+                'included_ranges' => $this->formatPageRanges($includedPages),
             ];
         }
 
@@ -97,6 +128,8 @@ class DocumentExtractorService
                 'total_pages' => 0,
                 'excluded_pages' => [],
                 'included_pages' => [],
+                'excluded_ranges' => '',
+                'included_ranges' => '',
             ];
         }
 
@@ -105,6 +138,8 @@ class DocumentExtractorService
             'total_pages' => 0,
             'excluded_pages' => [],
             'included_pages' => [],
+            'excluded_ranges' => '',
+            'included_ranges' => '',
         ];
     }
 

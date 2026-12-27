@@ -195,7 +195,7 @@
   <!-- TAB 1: TEXT & DOCUMENT -->
   <div id="panel-text" class="panel active">
     <div class="card">
-      <form id="textScanForm" action="{{ route('detector.scan.text') }}" method="POST" enctype="multipart/form-data" onsubmit="const b=document.getElementById('btnScanText'); b.disabled=true; b.textContent='Sedang Menganalisis...';">
+      <form id="textScanForm" action="{{ route('detector.scan.text') }}" method="POST" enctype="multipart/form-data" onsubmit="const b=window.document.getElementById('btnScanText'); if(b){b.disabled=true; b.textContent='Sedang Menganalisis...';}">
         @csrf
         <div class="form-group">
           <label class="field-label">Judul Dokumen (Opsional)</label>
