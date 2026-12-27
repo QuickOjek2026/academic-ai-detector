@@ -1,0 +1,10 @@
+/vendor
+/node_modules
+/roberta-worker
+/storage/app/private
+/storage/app/uploads
+/storage/logs/*.log
+/database/*.sqlite
+/tests
+/.git
+/jalankan_aplikasi.bat
