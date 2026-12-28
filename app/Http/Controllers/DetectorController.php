@@ -15,7 +15,16 @@ class DetectorController extends Controller
 {
     public function index(Request $request)
     {
-        $history = ScanReport::latest()->limit(15)->get();
+        // Select ONLY lightweight columns — NEVER fetch pdf_base64 / paragraphs_result / image previews on dashboard
+        $history = ScanReport::select([
+            'id',
+            'uuid',
+            'type',
+            'title',
+            'filename',
+            'overall_ai_score',
+            'created_at',
+        ])->latest()->limit(15)->get();
         $cfg = $this->getGeminiConfig($request);
 
         return view('detector.index', [
@@ -112,26 +121,32 @@ class DetectorController extends Controller
         // Deterministic content hash of included text + excluded page scope for cross-instance consistency
         $docContentHash = hash('sha256', $text . '|' . ($extractMeta['excluded_ranges'] ?? ''));
 
-        // Check existing DB reports (read-only) for an identical word_v3 scan so Vercel cold starts
-        // NEVER return inconsistent scores on the exact same document + excluded pages
+        // Check existing DB reports (read-only, lightweight metadata only) for an identical word_v5 scan
         $cachedReport = null;
         try {
             $recentMatches = ScanReport::where('type', 'text')
                 ->where('word_count', $layer1['word_count'])
                 ->latest('id')
                 ->limit(40)
-                ->get(['id', 'engines_result', 'paragraphs_result']);
+                ->get(['id', 'engines_result']);
 
+            $matchedId = null;
             foreach ($recentMatches as $candidate) {
                 $meta = $candidate->engines_result[0] ?? null;
                 if (
                     is_array($meta)
                     && ($meta['calc_version'] ?? '') === 'word_v5'
                     && ($meta['content_hash'] ?? '') === $docContentHash
-                    && is_array($candidate->paragraphs_result)
                 ) {
-                    $cachedReport = $candidate;
+                    $matchedId = $candidate->id;
                     break;
+                }
+            }
+
+            if ($matchedId !== null) {
+                $found = ScanReport::select(['id', 'engines_result', 'paragraphs_result'])->find($matchedId);
+                if ($found && is_array($found->paragraphs_result)) {
+                    $cachedReport = $found;
                 }
             }
         } catch (\Throwable $e) {
@@ -361,30 +376,55 @@ class DetectorController extends Controller
 
     public function report(string $uuid)
     {
-        $report = ScanReport::where('uuid', $uuid)->firstOrFail();
+        // Exclude pdf_base64 so opening a report page never downloads multi-MB base64 blobs from Supabase
+        $report = ScanReport::select([
+            'id',
+            'uuid',
+            'type',
+            'title',
+            'filename',
+            'pdf_path',
+            'excluded_pages',
+            'word_count',
+            'overall_ai_score',
+            'ai_pure_score',
+            'ai_humanized_score',
+            'external_api_score',
+            'engines_result',
+            'primary_sources',
+            'paragraphs_result',
+            'image_forensics',
+            'image_preview',
+            'ela_preview',
+            'created_at',
+            'updated_at',
+        ])->where('uuid', $uuid)->firstOrFail();
+
         return view('detector.report', ['report' => $report]);
     }
 
     public function streamPdf(string $uuid)
     {
-        $report = ScanReport::where('uuid', $uuid)->firstOrFail();
+        $report = ScanReport::select(['id', 'uuid', 'filename', 'pdf_path', 'pdf_base64'])
+            ->where('uuid', $uuid)
+            ->firstOrFail();
         $safeName = preg_replace('/[^A-Za-z0-9._-]/', '_', $report->filename ?: 'dokumen.pdf');
+
+        $headers = [
+            'Content-Type' => 'application/pdf',
+            'Content-Disposition' => 'inline; filename="' . $safeName . '"',
+            'Cache-Control' => 'public, max-age=604800, immutable',
+        ];
 
         if ($report->pdf_path && !str_starts_with($report->pdf_path, 'db:') && Storage::disk('local')->exists($report->pdf_path)) {
             $fullPath = Storage::disk('local')->path($report->pdf_path);
-            return response()->file($fullPath, [
-                'Content-Type' => 'application/pdf',
-                'Content-Disposition' => 'inline; filename="' . $safeName . '"',
-            ]);
+            return response()->file($fullPath, $headers);
         }
 
         if (!empty($report->pdf_base64)) {
             $binary = base64_decode($report->pdf_base64, true);
             if ($binary !== false) {
-                return response($binary, 200, [
-                    'Content-Type' => 'application/pdf',
-                    'Content-Disposition' => 'inline; filename="' . $safeName . '"',
-                ]);
+                return response($binary, 200, $headers);
             }
         }
 
@@ -393,7 +433,7 @@ class DetectorController extends Controller
 
     public function destroy(string $uuid)
     {
-        $report = ScanReport::where('uuid', $uuid)->first();
+        $report = ScanReport::select(['id', 'uuid', 'pdf_path'])->where('uuid', $uuid)->first();
         if ($report) {
             if ($report->pdf_path && Storage::disk('local')->exists($report->pdf_path)) {
                 Storage::disk('local')->delete($report->pdf_path);
