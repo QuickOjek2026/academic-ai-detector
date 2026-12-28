@@ -106,17 +106,26 @@ class DetectorTest extends TestCase
                     'content' => [
                         'parts' => [[
                             'text' => json_encode([
-                                'overall_ai_score' => 80,
-                                'ai_pure_pct' => 25,
-                                'ai_humanized_pct' => 55,
-                                'summary' => 'Terdeteksi pola AI-Humanized dan style shift antar-paragraf.',
-                                'flagged_paragraphs' => [[
-                                    'index' => 1,
-                                    'level' => 'high',
-                                    'score' => 82,
-                                    'category' => 'ai_humanized',
-                                    'reason' => 'Sisipan opini artifisial khas AI-humanizer.',
-                                ]],
+                                'overall_ai_score' => 99, // ignored: must be computed per-word from flagged paragraphs
+                                'ai_pure_pct' => 50,
+                                'ai_humanized_pct' => 49,
+                                'summary' => 'Terdeteksi campuran Full AI dan AI-Humanizer.',
+                                'flagged_paragraphs' => [
+                                    [
+                                        'index' => 1,
+                                        'level' => 'high',
+                                        'score' => 88,
+                                        'category' => 'ai_pure',
+                                        'reason' => 'Gaya ensiklopedis standar AI.',
+                                    ],
+                                    [
+                                        'index' => 2,
+                                        'level' => 'high',
+                                        'score' => 82,
+                                        'category' => 'ai_humanized',
+                                        'reason' => 'Sisipan opini artifisial khas AI-humanizer.',
+                                    ],
+                                ],
                             ]),
                         ]],
                     ],
@@ -124,22 +133,43 @@ class DetectorTest extends TestCase
             ], 200),
         ]);
 
-        $text = "Bagi saya, selisih porsi kedua pos ini paling jujur menyingkap apakah sebuah bisnis termasuk padat modal atau ringan. Di atas kertas pola ini tampak sangat rapi, padahal pada praktiknya banyak kendala terjadi di lapangan.";
+        // 3 paragraphs: P1 (Full AI, 30 words), P2 (AI Humanizer, 30 words), P3 (Human field observation, 30 words)
+        $p1 = "Transformasi digital merupakan keniscayaan strategis dalam lanskap bisnis modern yang terus berkembang pesat setiap tahun guna mendorong inovasi operasional perusahaan secara menyeluruh serta menciptakan keunggulan kompetitif berkelanjutan bagi organisasi bisnis masa kini.";
+        $p2 = "Bagi saya, selisih porsi kedua pos ini paling jujur menyingkap apakah sebuah bisnis termasuk padat modal atau ringan. Di atas kertas pola ini tampak rapi, padahal pada praktiknya banyak kendala operasional muncul.";
+        $p3 = "Berdasarkan wawancara langsung dengan Bapak Hendra di gudang Bekasi pada tanggal 12 Maret 2026, pencatatan stok masih memakai buku tulis harian sehingga petugas sering menemukan selisih fisik barang saat pengiriman sangat ramai.";
+        $text = "{$p1}\n\n{$p2}\n\n{$p3}";
 
         $response = $this->withSession(['gemini_api_key' => 'test-key-123'])
             ->post('/scan/text', [
-                'title' => 'Uji Gemini Layer 2',
+                'title' => 'Uji Gemini Per-Kata',
                 'text' => $text,
                 'excluded_pages' => '1,4-7,10',
             ]);
 
         $report = ScanReport::latest('id')->first();
         $this->assertNotNull($report);
-        $this->assertSame(80, $report->overall_ai_score); // 25% Full AI + 55% AI Humanizer = 80%
-        $this->assertSame(25, $report->ai_pure_score);
-        $this->assertSame(55, $report->ai_humanized_score);
+        $meta = $report->engines_result[0] ?? [];
+        $this->assertSame('word_v3', $meta['calc_version'] ?? null);
+        $expectedFull = (int) round(($meta['full_ai_words'] / max(1, $meta['total_words'])) * 100);
+        $expectedHum = (int) round(($meta['humanizer_words'] / max(1, $meta['total_words'])) * 100);
+        $this->assertSame($expectedFull, $report->ai_pure_score);
+        $this->assertSame($expectedHum, $report->ai_humanized_score);
+        $this->assertSame($expectedFull + $expectedHum, $report->overall_ai_score);
+        $this->assertSame(100 - $report->overall_ai_score, $report->external_api_score);
         $this->assertSame('1,4,5,6,7,10', $report->excluded_pages);
         $response->assertRedirect(route('detector.report', $report->uuid));
+
+        // Second identical scan must return 100% consistent cached result
+        $this->withSession(['gemini_api_key' => 'test-key-123'])
+            ->post('/scan/text', [
+                'title' => 'Uji Konsistensi',
+                'text' => $text,
+                'excluded_pages' => '1,4-7,10',
+            ]);
+        $report2 = ScanReport::latest('id')->first();
+        $this->assertSame($report->overall_ai_score, $report2->overall_ai_score);
+        $this->assertSame($report->ai_pure_score, $report2->ai_pure_score);
+        $this->assertSame($report->ai_humanized_score, $report2->ai_humanized_score);
 
         $page = $this->get(route('detector.report', $report->uuid));
         $page->assertStatus(200);

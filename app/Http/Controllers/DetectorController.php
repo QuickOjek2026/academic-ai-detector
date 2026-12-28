@@ -106,23 +106,49 @@ class DetectorController extends Controller
         }
 
         // Layer 1: Academic AI Detector (Stylometry + ID/EN Cliché + Anti-Humanizer)
+        // Computed strictly on included pages only (excluded pages already removed by extractor)
         $layer1 = $academicDetector->analyze($text);
+
+        // Deterministic content hash of included text + excluded page scope for cross-instance consistency
+        $docContentHash = hash('sha256', $text . '|' . ($extractMeta['excluded_ranges'] ?? ''));
+
+        // Check existing DB reports (read-only) for an identical word_v3 scan so Vercel cold starts
+        // NEVER return inconsistent scores on the exact same document + excluded pages
+        $cachedReport = null;
+        try {
+            $recentMatches = ScanReport::where('type', 'text')
+                ->where('word_count', $layer1['word_count'])
+                ->latest('id')
+                ->limit(40)
+                ->get(['id', 'engines_result', 'paragraphs_result']);
+
+            foreach ($recentMatches as $candidate) {
+                $meta = $candidate->engines_result[0] ?? null;
+                if (
+                    is_array($meta)
+                    && ($meta['calc_version'] ?? '') === 'word_v3'
+                    && ($meta['content_hash'] ?? '') === $docContentHash
+                    && is_array($candidate->paragraphs_result)
+                ) {
+                    $cachedReport = $candidate;
+                    break;
+                }
+            }
+        } catch (\Throwable $e) {
+            $cachedReport = null;
+        }
 
         // Layer 2: Gemini Qualitative Forensic Audit (ONLY on included pages, never excluded pages)
         $geminiCfg = $this->getGeminiConfig($request);
         $geminiKey = $geminiCfg['api_key'];
         $geminiModel = $geminiCfg['model'];
-        $layer2 = $geminiForensic->analyze($layer1['paragraphs'], $geminiKey, $geminiModel, $extractMeta);
 
-        // Merge Layer 1 + Layer 2 into 2 clean categories:
-        // 1. Full AI (Red) — source_id = 1
-        // 2. AI Humanizer (Orange) — source_id = 2
-        // Total AI Detection Index = Full AI (%) + AI Humanizer (%)
         $paragraphs = $layer1['paragraphs'];
         $forensicSummary = null;
-        $layer2Status = $layer2['status'] ?? 'unconfigured';
+        $layer2Status = 'unconfigured';
+        $usedGeminiModel = $geminiModel;
 
-        // Normalize Layer 1 paragraphs into ai_pure (1) vs ai_humanized (2)
+        // Normalize Layer 1 paragraphs into Full AI (1) vs AI Humanizer (2)
         foreach ($paragraphs as &$p) {
             if (($p['level'] ?? 'none') !== 'none') {
                 $p['source_id'] = (($p['source_id'] ?? 1) === 2) ? 2 : 1;
@@ -130,51 +156,84 @@ class DetectorController extends Controller
         }
         unset($p);
 
-        if ($layer2Status === 'live') {
-            $forensicSummary = $layer2['summary'] ?? null;
+        if ($cachedReport) {
+            $paragraphs = $cachedReport->paragraphs_result;
+            $cachedMeta = $cachedReport->engines_result[0] ?? [];
+            $forensicSummary = $cachedMeta['note'] ?? null;
+            $layer2Status = $cachedMeta['gemini_status'] ?? 'live';
+            $usedGeminiModel = $cachedMeta['gemini_model'] ?? $geminiModel;
+        } else {
+            $layer2 = $geminiForensic->analyze($paragraphs, $geminiKey, $geminiModel, $extractMeta);
+            $layer2Status = $layer2['status'] ?? 'unconfigured';
+            $usedGeminiModel = $layer2['model'] ?? $geminiModel;
 
-            $geminiMap = [];
-            foreach (($layer2['flagged_paragraphs'] ?? []) as $fp) {
-                if (isset($fp['index'])) {
-                    $geminiMap[(int) $fp['index']] = $fp;
-                }
-            }
+            if ($layer2Status === 'live') {
+                $forensicSummary = $layer2['summary'] ?? null;
 
-            foreach ($paragraphs as &$p) {
-                if (($p['word_count'] ?? 0) < 18) {
-                    continue;
-                }
-                $g = $geminiMap[$p['index']] ?? null;
-                if ($g) {
-                    $gScore = max(0, min(98, (int) ($g['score'] ?? 70)));
-                    $p['risk_score'] = max($p['risk_score'], $gScore);
-                    $p['level'] = ($g['level'] ?? 'high') === 'high' || $p['risk_score'] >= 55 ? 'high' : 'med';
-                    $p['source_id'] = (($g['category'] ?? 'ai_humanized') === 'ai_pure') ? 1 : 2;
-                    if (!empty($g['reason'])) {
-                        array_unshift($p['reasons'], 'Gemini Forensik: ' . $g['reason']);
+                $geminiMap = [];
+                foreach (($layer2['flagged_paragraphs'] ?? []) as $fp) {
+                    if (isset($fp['index'])) {
+                        $geminiMap[(int) $fp['index']] = $fp;
                     }
                 }
-            }
-            unset($p);
 
-            // Calculate Full AI (%) and AI Humanizer (%) so sum <= 100 and Overall = Full AI + AI Humanizer
-            $rawPure = max(0, min(100, (int) $layer2['ai_pure_pct']));
-            $rawHum = max(0, min(100, (int) $layer2['ai_humanized_pct']));
-            if (($rawPure + $rawHum) > 100) {
-                $scale = 100 / ($rawPure + $rawHum);
-                $fullAiPct = (int) round($rawPure * $scale);
-                $humanizerPct = 100 - $fullAiPct;
+                foreach ($paragraphs as &$p) {
+                    if (($p['word_count'] ?? 0) < 15) {
+                        continue;
+                    }
+                    $g = $geminiMap[$p['index']] ?? null;
+                    if ($g) {
+                        $gScore = max(0, min(98, (int) ($g['score'] ?? 70)));
+                        $p['risk_score'] = max($p['risk_score'], $gScore);
+                        $p['level'] = ($g['level'] ?? 'high') === 'high' || $p['risk_score'] >= 55 ? 'high' : 'med';
+                        $p['source_id'] = (($g['category'] ?? 'ai_humanized') === 'ai_pure') ? 1 : 2;
+                        if (!empty($g['reason'])) {
+                            array_unshift($p['reasons'], 'Gemini Forensik: ' . $g['reason']);
+                        }
+                    }
+                }
+                unset($p);
             } else {
-                $fullAiPct = $rawPure;
-                $humanizerPct = $rawHum;
+                $forensicSummary = $layer2['note'] ?? null;
             }
-        } else {
-            // Layer 1 fallback: Full AI = cliché + stylometry; AI Humanizer = humanizer
-            $fullAiPct = min(100, $layer1['cliche_pct'] + $layer1['stylometry_pct']);
-            $humanizerPct = min(100 - $fullAiPct, $layer1['humanizer_pct']);
         }
 
-        $overallScore = min(100, $fullAiPct + $humanizerPct);
+        // EXACT PER-WORD PERCENTAGE CALCULATION across ALL words of the included pages:
+        // - Excluded pages are already omitted before extraction (0 words in $paragraphs, NOT counted as Non-AI)
+        // - Full AI (%) = round(fullAiWords / totalWords * 100)
+        // - AI Humanizer (%) = round(humanizerWords / totalWords * 100)
+        // - AI Detection Index (%) = Full AI (%) + AI Humanizer (%)
+        // - Non-AI (%) = 100 - AI Detection Index (%)
+        $totalWords = 0;
+        $fullAiWords = 0;
+        $humanizerWords = 0;
+
+        foreach ($paragraphs as $p) {
+            $wc = max(0, (int) ($p['word_count'] ?? 0));
+            $totalWords += $wc;
+            if (($p['level'] ?? 'none') !== 'none') {
+                if ((int) ($p['source_id'] ?? 1) === 2) {
+                    $humanizerWords += $wc;
+                } else {
+                    $fullAiWords += $wc;
+                }
+            }
+        }
+
+        $denomWords = max(1, $totalWords);
+        $fullAiPct = (int) round(($fullAiWords / $denomWords) * 100);
+        $humanizerPct = (int) round(($humanizerWords / $denomWords) * 100);
+
+        // Guard against rounding sum > 100%
+        if (($fullAiPct + $humanizerPct) > 100) {
+            if ($fullAiPct >= $humanizerPct) {
+                $fullAiPct = 100 - $humanizerPct;
+            } else {
+                $humanizerPct = 100 - $fullAiPct;
+            }
+        }
+
+        $overallScore = $fullAiPct + $humanizerPct;
         $humanCleanPct = max(0, 100 - $overallScore);
 
         $primarySources = [];
@@ -228,7 +287,12 @@ class DetectorController extends Controller
                     'mode' => $layer2Status === 'live' ? 'Layer 1 + Layer 2 Gemini' : 'Layer 1 Lokal',
                     'status' => $layer2Status === 'live' ? 'live' : 'active',
                     'score' => $overallScore,
-                    'note' => $forensicSummary ?: ($layer2['note'] ?? 'Lapisan 1 lokal aktif. Isi Gemini API Key untuk mengaktifkan Audit Forensik Lapisan 2.'),
+                    'note' => $forensicSummary ?: 'Lapisan 1 lokal aktif.',
+                    'calc_version' => 'word_v3',
+                    'content_hash' => $docContentHash,
+                    'total_words' => $totalWords,
+                    'full_ai_words' => $fullAiWords,
+                    'humanizer_words' => $humanizerWords,
                     'total_pages' => $extractMeta['total_pages'],
                     'excluded_pages_list' => $extractMeta['excluded_pages'],
                     'included_pages_count' => count($extractMeta['included_pages']),
@@ -236,7 +300,7 @@ class DetectorController extends Controller
                     'included_pages_ranges' => $extractMeta['included_ranges'] ?? '',
                     'excluded_pages_ranges' => $extractMeta['excluded_ranges'] ?? '',
                     'gemini_status' => $layer2Status,
-                    'gemini_model' => $layer2['model'] ?? $geminiModel,
+                    'gemini_model' => $usedGeminiModel,
                 ],
             ],
             'primary_sources' => $primarySources,

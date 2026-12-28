@@ -39,11 +39,11 @@ class GeminiForensicService
 
         $modelsToTry = array_values(array_unique(array_merge([$primaryModel], self::FALLBACK_MODELS)));
 
-        // Collect ALL narrative paragraphs (word_count >= 18) across ALL included pages (1-15, 21-end, etc.)
-        // Budget raised to 150,000 chars so pages after excluded ranges are NEVER truncated.
+        // Collect ALL narrative paragraphs (word_count >= 15) across ALL included pages (1-15, 21-end, etc.)
+        // Budget 150,000 chars so pages after excluded ranges are NEVER truncated.
         $allEligible = [];
         foreach ($paragraphs as $p) {
-            if (($p['word_count'] ?? 0) < 18) {
+            if (($p['word_count'] ?? 0) < 15) {
                 continue;
             }
             $allEligible[] = "[P{$p['index']}] " . mb_substr($p['text'], 0, 1200);
@@ -80,11 +80,12 @@ class GeminiForensicService
             $incCount = count($pageMeta['included_pages'] ?? []);
             $excCount = count($pageMeta['excluded_pages'] ?? []);
             $totPages = (int) ($pageMeta['total_pages'] ?? ($incCount + $excCount));
-            $pageScopeNote = "\n\nCAKUPAN HALAMAN (WAJIB DIPATUHI): Dari total {$totPages} halaman PDF, {$excCount} halaman ({$pageMeta['excluded_ranges']}) DIKECUALIKAN dan sudah dibuang sepenuhnya. Teks di bawah ini HANYA berisi {$incCount} halaman yang dianalisis (Hal. {$pageMeta['included_ranges']}). Hitung persentase ai_pure_pct dan ai_humanized_pct HANYA dari {$incCount} halaman yang dikirim ini (total basis = 100%). Halaman yang dikecualikan TIDAK masuk perhitungan dan TIDAK boleh dianggap sebagai Non-AI.";
+            $pageScopeNote = "\n\nCAKUPAN HALAMAN (WAJIB DIPATUHI): Dari total {$totPages} halaman PDF, {$excCount} halaman ({$pageMeta['excluded_ranges']}) DIKECUALIKAN dan sudah dibuang sepenuhnya. Teks di bawah ini HANYA berisi {$incCount} halaman yang dianalisis (Hal. {$pageMeta['included_ranges']}). Evaluasi setiap paragraf yang dikirim di bawah ini secara lengkap.";
         }
 
         // Deterministic content-hash cache: identical document + excluded pages ALWAYS returns consistent result
-        $cacheKey = 'gemini_cache/v2_' . hash('sha256', $joinedText . '|' . $pageScopeNote) . '.json';
+        $contentHash = hash('sha256', $joinedText . '|' . $pageScopeNote);
+        $cacheKey = 'gemini_cache/v3_' . $contentHash . '.json';
         try {
             if (Storage::disk('local')->exists($cacheKey)) {
                 $cached = json_decode(Storage::disk('local')->get($cacheKey), true);
@@ -109,11 +110,11 @@ Rubrik Kalibrasi Skor Wajib (agar stabil & konsisten):
 - 46%–70%: Campuran signifikan antara AI murni dan AI-humanized.
 - 71%–95%: Dominan dibuat AI atau diproses AI-humanizer secara sistematis di hampir seluruh bab.
 
-Keluarkan HANYA JSON valid dengan skema persis berikut (pastikan ai_pure_pct + ai_humanized_pct <= 100, keduanya saling terpisah dan jumlahnya adalah persentase total AI; basis 100% HANYA dari paragraf yang dikirim di bawah ini):
+Keluarkan HANYA JSON valid dengan skema persis berikut. WAJIB daftarkan SEMUA nomor paragraf [P...] yang terindikasi ai_pure atau ai_humanized di dalam `flagged_paragraphs` (jangan hanya contoh sebagian, karena persentase dihitung persis per-kata dari daftar `flagged_paragraphs`). Buat `reason` singkat maksimal 10 kata agar JSON ringkas dan lengkap:
 {
-  "ai_pure_pct": <integer 0-100, persentase porsi dokumen yang Full AI / AI murni>,
-  "ai_humanized_pct": <integer 0-100, persentase porsi dokumen yang AI Humanizer / parafrase AI>,
-  "overall_ai_score": <integer 0-100, WAJIB sama dengan ai_pure_pct + ai_humanized_pct>,
+  "ai_pure_pct": <integer 0-100>,
+  "ai_humanized_pct": <integer 0-100>,
+  "overall_ai_score": <integer 0-100>,
   "summary": "<ringkasan forensik 1-2 kalimat dalam bahasa Indonesia>",
   "flagged_paragraphs": [
     {
@@ -121,7 +122,7 @@ Keluarkan HANYA JSON valid dengan skema persis berikut (pastikan ai_pure_pct + a
       "level": "high" | "med",
       "score": <integer 40-98>,
       "category": "ai_pure" | "ai_humanized",
-      "reason": "<alasan singkat spesifik dalam bahasa Indonesia>"
+      "reason": "<alasan singkat maks 10 kata dalam bahasa Indonesia>"
     }
   ]
 }
@@ -129,68 +130,81 @@ PROMPT;
 
         $lastError = 'Tidak ada model Gemini yang merespons.';
 
-        foreach ($modelsToTry as $modelName) {
+        foreach ($modelsToTry as $modelIdx => $modelName) {
             $endpoint = "https://generativelanguage.googleapis.com/v1beta/models/{$modelName}:generateContent?key=" . urlencode($apiKey);
+            // Retry primary model twice on transient 503/429 before falling back to keep results 100% consistent
+            $attempts = ($modelIdx === 0) ? 2 : 1;
 
-            try {
-                $resp = Http::timeout(60)->post($endpoint, [
-                    'systemInstruction' => [
-                        'parts' => [['text' => $systemPrompt . $pageScopeNote]],
-                    ],
-                    'contents' => [
-                        [
-                            'role' => 'user',
-                            'parts' => [['text' => "Audit paragraf dokumen akademik berikut:\n\n" . $joinedText]],
+            for ($attempt = 1; $attempt <= $attempts; $attempt++) {
+                try {
+                    $resp = Http::timeout(55)->post($endpoint, [
+                        'systemInstruction' => [
+                            'parts' => [['text' => $systemPrompt . $pageScopeNote]],
                         ],
-                    ],
-                    'generationConfig' => [
-                        'temperature' => 0.0,
-                        'topK' => 1,
-                        'seed' => 42,
-                        'responseMimeType' => 'application/json',
-                    ],
-                ]);
+                        'contents' => [
+                            [
+                                'role' => 'user',
+                                'parts' => [['text' => "Audit SEMUA paragraf dokumen akademik berikut:\n\n" . $joinedText]],
+                            ],
+                        ],
+                        'generationConfig' => [
+                            'temperature' => 0.0,
+                            'topK' => 1,
+                            'seed' => 42,
+                            'maxOutputTokens' => 8192,
+                            'responseMimeType' => 'application/json',
+                        ],
+                    ]);
 
-                if (!$resp->successful()) {
-                    $status = $resp->status();
-                    $errMsg = $resp->json('error.message') ?? ("HTTP {$status}");
-                    $lastError = "Gemini ({$modelName}): {$errMsg}";
-                    // Retry next fallback model on 503/429/404/400 model unavailability
-                    if (in_array($status, [400, 404, 429, 500, 503], true)) {
+                    if (!$resp->successful()) {
+                        $status = $resp->status();
+                        $errMsg = $resp->json('error.message') ?? ("HTTP {$status}");
+                        $lastError = "Gemini ({$modelName}): {$errMsg}";
+                        if ($attempt < $attempts && in_array($status, [429, 500, 503], true)) {
+                            usleep(700000);
+                            continue;
+                        }
+                        if (in_array($status, [400, 404, 429, 500, 503], true)) {
+                            break;
+                        }
+                        return ['status' => 'error', 'note' => $lastError];
+                    }
+
+                    $rawText = (string) ($resp->json('candidates.0.content.parts.0.text') ?? '');
+                    $rawText = preg_replace('/^```json\s*|\s*```$/i', '', trim($rawText));
+                    $parsed = json_decode($rawText, true);
+
+                    if (!is_array($parsed) || !isset($parsed['flagged_paragraphs'])) {
+                        $lastError = "Respons JSON dari {$modelName} tidak valid.";
                         continue;
                     }
-                    return ['status' => 'error', 'note' => $lastError];
-                }
 
-                $rawText = (string) ($resp->json('candidates.0.content.parts.0.text') ?? '');
-                $rawText = preg_replace('/^```json\s*|\s*```$/i', '', trim($rawText));
-                $parsed = json_decode($rawText, true);
+                    $result = [
+                        'status' => 'live',
+                        'model' => $modelName,
+                        'content_hash' => $contentHash,
+                        'overall_ai_score' => max(0, min(100, (int) ($parsed['overall_ai_score'] ?? 0))),
+                        'ai_pure_pct' => max(0, min(100, (int) ($parsed['ai_pure_pct'] ?? 0))),
+                        'ai_humanized_pct' => max(0, min(100, (int) ($parsed['ai_humanized_pct'] ?? 0))),
+                        'summary' => (string) ($parsed['summary'] ?? ''),
+                        'flagged_paragraphs' => is_array($parsed['flagged_paragraphs'] ?? null) ? $parsed['flagged_paragraphs'] : [],
+                    ];
 
-                if (!is_array($parsed) || !isset($parsed['overall_ai_score'])) {
-                    $lastError = "Respons JSON dari {$modelName} tidak valid.";
-                    continue;
-                }
+                    try {
+                        Storage::disk('local')->put($cacheKey, json_encode($result, JSON_PRETTY_PRINT));
+                    } catch (\Throwable $e) {
+                        // Read-only serverless filesystem
+                    }
 
-                $result = [
-                    'status' => 'live',
-                    'model' => $modelName,
-                    'overall_ai_score' => max(0, min(100, (int) $parsed['overall_ai_score'])),
-                    'ai_pure_pct' => max(0, min(100, (int) ($parsed['ai_pure_pct'] ?? 0))),
-                    'ai_humanized_pct' => max(0, min(100, (int) ($parsed['ai_humanized_pct'] ?? 0))),
-                    'summary' => (string) ($parsed['summary'] ?? ''),
-                    'flagged_paragraphs' => is_array($parsed['flagged_paragraphs'] ?? null) ? $parsed['flagged_paragraphs'] : [],
-                ];
-
-                try {
-                    Storage::disk('local')->put($cacheKey, json_encode($result, JSON_PRETTY_PRINT));
+                    return $result;
                 } catch (\Throwable $e) {
-                    // Read-only serverless filesystem
+                    $lastError = "Gagal menghubungi {$modelName}: " . $e->getMessage();
+                    if ($attempt < $attempts) {
+                        usleep(500000);
+                        continue;
+                    }
+                    break;
                 }
-
-                return $result;
-            } catch (\Throwable $e) {
-                $lastError = "Gagal menghubungi {$modelName}: " . $e->getMessage();
-                continue;
             }
         }
 
