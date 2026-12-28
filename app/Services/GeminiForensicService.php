@@ -61,7 +61,7 @@ class GeminiForensicService
 
         $fullJoined = implode("\n\n", $allEligible);
         $contentHash = hash('sha256', $fullJoined . '|' . $pageScopeNote);
-        $cacheKey = 'gemini_cache/v4_' . $contentHash . '.json';
+        $cacheKey = 'gemini_cache/v5_' . $contentHash . '.json';
 
         try {
             if (Storage::disk('local')->exists($cacheKey)) {
@@ -99,7 +99,8 @@ Anda adalah auditor forensik tulisan AI akademik (skripsi, laporan akhir, tesis,
 Tugas Anda: analisis SETIAP paragraf bernomor [P1], [P2], dst. berikut secara objektif, KONSISTEN, dan DETERMINISTIK untuk mendeteksi:
 1. Tulisan Full AI (ai_pure): bahasa ensiklopedis mulus, struktur paralel sangat simetris, frasa klise AI, transisi mekanis, pola poin/penjelasan generatif berulang.
 2. Tulisan AI Humanizer (ai_humanized): teks AI yang diparafrase agar lolos detektor (sisipan opini "Bagi saya/Menurut saya" di tinjauan pustaka, pola "Di atas kertas..., padahal...", pertanyaan retoris pendek, aforisme penutup paragraf, kontras gaya tajam/style shift antar-subbab, atau anomali zero-cliché).
-3. Pengaman False Positive: jangan tandai paragraf yang murni berisi data observasi lapangan/wawancara nyata atau kutipan formal wajar tanpa pola AI.
+3. Tabel Teks Konseptual (BMC, SWOT, Matriks Strategi, Perancangan): deteksi blok tabel yang berisi pola simetris generatif AI (jumlah item & panjang baris seragam, ritme daftar "A, B, C, dan D." berulang di hampir semua baris); jangan tandai tabel murni angka laporan keuangan.
+4. Pengaman False Positive: jangan tandai paragraf yang murni berisi data observasi lapangan/wawancara nyata atau kutipan formal wajar tanpa pola AI.
 
 Keluarkan HANYA JSON valid dengan skema persis berikut. WAJIB daftarkan SEMUA nomor paragraf [P...] yang terindikasi ai_pure atau ai_humanized di dalam `flagged_paragraphs` (jangan hanya contoh sebagian, karena persentase dihitung persis per-kata dari daftar `flagged_paragraphs`). Buat `reason` singkat maksimal 10 kata agar JSON ringkas dan lengkap:
 {

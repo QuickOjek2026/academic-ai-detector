@@ -95,7 +95,8 @@ class AcademicAiDetectorService
     {
         $words = $this->tokenizeWords($text);
         $totalWords = count($words);
-        $rawParagraphs = preg_split('/\r?\n\s*\r?\n+/', trim($text)) ?: [];
+        $splitParagraphs = preg_split('/\r?\n\s*\r?\n+/', trim($text)) ?: [];
+        $rawParagraphs = $this->mergeConsecutiveTableBlocks($splitParagraphs);
 
         $lowerDoc = mb_strtolower($text, 'UTF-8');
         $docClicheHits = $this->countPhraseHits($lowerDoc, self::AI_PHRASES_ID)
@@ -287,6 +288,14 @@ class AcademicAiDetectorService
                 $score += 14;
                 $weights[4] += 14;
                 $reasons[] = 'Pengulangan pola pembuka kalimat seragam antar-kalimat';
+            }
+
+            // 7B. AI-Generated Conceptual Table Block Detection (BMC, SWOT, Strategy Matrices)
+            $tableSignal = $this->detectAiTableSymmetry($rawPara);
+            if ($tableSignal['points'] > 0) {
+                $score += $tableSignal['points'];
+                $weights[4] += $tableSignal['points'];
+                $reasons[] = $tableSignal['reason'];
             }
 
             // 8. False-Positive Guardrail: empirical field observation with 0 AI clichés/humanizer tells
@@ -519,5 +528,109 @@ class AcademicAiDetectorService
             }
         }
         return false;
+    }
+
+    /**
+     * Merge 3+ consecutive short non-numeric text rows (4-21 words each, e.g. BMC/SWOT table rows
+     * extracted as separate blocks from PDF) into a single evaluable table block.
+     */
+    private function mergeConsecutiveTableBlocks(array $blocks): array
+    {
+        $result = [];
+        $buffer = [];
+        $bufferWords = 0;
+
+        $flush = function () use (&$result, &$buffer, &$bufferWords) {
+            if (empty($buffer)) {
+                return;
+            }
+            if (count($buffer) >= 3 && $bufferWords >= 28) {
+                $result[] = implode("\n", $buffer);
+            } else {
+                foreach ($buffer as $b) {
+                    $result[] = $b;
+                }
+            }
+            $buffer = [];
+            $bufferWords = 0;
+        };
+
+        foreach ($blocks as $raw) {
+            $trimmed = trim($raw);
+            if ($trimmed === '') {
+                continue;
+            }
+            $flat = trim(preg_replace('/\s+/u', ' ', $trimmed));
+            $wc = count($this->tokenizeWords($flat));
+
+            $isHeading = (bool) preg_match('/^(BAB\s+[IVX0-9]+|\d+\.\d+(?:\.\d+)?\s+[A-Z]|DAFTAR\s+|HALAMAN\s+|KATA\s+PENGANTAR)/u', $flat);
+            $isShortTableRow = ($wc >= 4 && $wc <= 21) && !$isHeading && !$this->isNonNarrative($flat);
+
+            if ($isShortTableRow) {
+                $buffer[] = $trimmed;
+                $bufferWords += $wc;
+            } else {
+                $flush();
+                $result[] = $trimmed;
+            }
+        }
+        $flush();
+
+        return $result;
+    }
+
+    /**
+     * Detect AI-generated conceptual tables (BMC, SWOT, strategy matrices):
+     * 4+ rows with highly uniform row length AND repetitive comma-separated phrase cadence ("A, B, C, dan D.").
+     */
+    private function detectAiTableSymmetry(string $rawPara): array
+    {
+        $lines = array_values(array_filter(
+            array_map('trim', preg_split('/\r?\n+/', $rawPara) ?: []),
+            fn ($l) => $l !== '' && !$this->isNonNarrative($l)
+        ));
+
+        if (count($lines) < 4) {
+            return ['points' => 0, 'reason' => ''];
+        }
+
+        $rowLengths = [];
+        $commaListRows = 0;
+        $shortClauseRows = 0;
+
+        foreach ($lines as $line) {
+            $wc = count($this->tokenizeWords($line));
+            if ($wc < 4 || $wc > 28) {
+                continue;
+            }
+            $rowLengths[] = $wc;
+            $shortClauseRows++;
+            if (substr_count($line, ',') >= 2) {
+                $commaListRows++;
+            }
+        }
+
+        if ($shortClauseRows < 4) {
+            return ['points' => 0, 'reason' => ''];
+        }
+
+        $rowCv = $this->coefficientOfVariation($rowLengths);
+        $commaRatio = $commaListRows / $shortClauseRows;
+
+        if ($rowCv < 0.25 && $commaRatio >= 0.60) {
+            return [
+                'points' => 32,
+                'reason' => 'Pola tabel teks simetris khas generate AI (' . $shortClauseRows . ' baris seragam, CV=' . number_format($rowCv, 2) . ', daftar koma berulang)',
+            ];
+        }
+
+        if ($rowCv < 0.22 && $shortClauseRows >= 5 && $commaRatio >= 0.40) {
+            return [
+                'points' => 24,
+                'reason' => 'Keseragaman struktur baris tabel teks khas AI (' . $shortClauseRows . ' baris, CV=' . number_format($rowCv, 2) . ')',
+            ];
+        }
+
+        return ['points' => 0, 'reason' => ''];
     }
 }

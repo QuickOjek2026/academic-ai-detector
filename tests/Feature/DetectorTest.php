@@ -149,7 +149,7 @@ class DetectorTest extends TestCase
         $report = ScanReport::latest('id')->first();
         $this->assertNotNull($report);
         $meta = $report->engines_result[0] ?? [];
-        $this->assertSame('word_v5', $meta['calc_version'] ?? null);
+        $this->assertSame('word_v6', $meta['calc_version'] ?? null);
         $this->assertSame('Asia/Jakarta', config('app.timezone'));
         $expectedFull = (int) round(($meta['full_ai_words'] / max(1, $meta['total_words'])) * 100);
         $expectedHum = (int) round(($meta['humanizer_words'] / max(1, $meta['total_words'])) * 100);
@@ -179,5 +179,29 @@ class DetectorTest extends TestCase
         $page->assertSee('Hal. 1, 4, 5, 6, 7, 10');
         $page->assertSee('hl-ai-orange');
         $page->assertDontSee('Engine: <strong>academic-ai-detector</strong>', false);
+    }
+
+    public function test_ai_generated_conceptual_bmc_table_is_detected(): void
+    {
+        $bmcTable = implode("\n\n", [
+            '2 Value Propositions Pasang rapi, teknisi dekat, respons gangguan jelas, tagihan transparan.',
+            '3 Channels Kunjungan langsung, WhatsApp, situs web, media sosial, dan rekomendasi pelanggan.',
+            '4 Customer Relationships Nomor layanan, tiket gangguan, pengecekan berkala, dan potongan untuk rujukan.',
+            '5 Revenue Streams Langganan bulanan, biaya pasang, dan paket perawatan.',
+            '6 Key Resources PKS dengan ISP berizin, teknisi, kas, perangkat, dan sistem tagihan.',
+            '7 Key Activities Survei lokasi, pemasangan, perawatan, penagihan, dan pelaporan pelanggan ke ISP.',
+            '8 Key Partnerships Satu ISP induk, pemasok perangkat, payment gateway, pengelola ruko atau kos.',
+            '9 Cost Structure Biaya layanan ke ISP, perangkat, gaji, sewa, pemasaran, perizinan, dan pajak.',
+        ]);
+
+        $response = $this->post('/scan/text', [
+            'title' => 'Uji Tabel BMC AI PT Nauwalra',
+            'text' => $bmcTable,
+        ]);
+
+        $report = ScanReport::latest('id')->first();
+        $this->assertNotNull($report);
+        $this->assertGreaterThanOrEqual(80, $report->overall_ai_score);
+        $response->assertRedirect(route('detector.report', $report->uuid));
     }
 }

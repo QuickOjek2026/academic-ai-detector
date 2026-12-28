@@ -135,7 +135,7 @@ class DetectorController extends Controller
                 $meta = $candidate->engines_result[0] ?? null;
                 if (
                     is_array($meta)
-                    && ($meta['calc_version'] ?? '') === 'word_v5'
+                    && ($meta['calc_version'] ?? '') === 'word_v6'
                     && ($meta['content_hash'] ?? '') === $docContentHash
                 ) {
                     $matchedId = $candidate->id;
@@ -303,7 +303,7 @@ class DetectorController extends Controller
                     'status' => $layer2Status === 'live' ? 'live' : 'active',
                     'score' => $overallScore,
                     'note' => $forensicSummary ?: 'Ensemble 4-Lapis (SlopTotal + Lynote + Anti-Humanizer + Gemini 3.5) aktif.',
-                    'calc_version' => 'word_v5',
+                    'calc_version' => 'word_v6',
                     'content_hash' => $docContentHash,
                     'total_words' => $totalWords,
                     'full_ai_words' => $fullAiWords,
