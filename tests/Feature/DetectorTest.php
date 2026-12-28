@@ -149,7 +149,7 @@ class DetectorTest extends TestCase
         $report = ScanReport::latest('id')->first();
         $this->assertNotNull($report);
         $meta = $report->engines_result[0] ?? [];
-        $this->assertSame('word_v4', $meta['calc_version'] ?? null);
+        $this->assertSame('word_v5', $meta['calc_version'] ?? null);
         $this->assertSame('Asia/Jakarta', config('app.timezone'));
         $expectedFull = (int) round(($meta['full_ai_words'] / max(1, $meta['total_words'])) * 100);
         $expectedHum = (int) round(($meta['humanizer_words'] / max(1, $meta['total_words'])) * 100);
@@ -174,6 +174,8 @@ class DetectorTest extends TestCase
 
         $page = $this->get(route('detector.report', $report->uuid));
         $page->assertStatus(200);
+        $page->assertSee('Diperiksa pada:');
+        $page->assertSee('WIB');
         $page->assertSee('Hal. 1, 4, 5, 6, 7, 10');
         $page->assertSee('hl-ai-orange');
         $page->assertDontSee('Engine: <strong>academic-ai-detector</strong>', false);

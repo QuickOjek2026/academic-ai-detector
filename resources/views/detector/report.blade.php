@@ -527,7 +527,12 @@
 
   <!-- RIGHT: CLEAN TURNITIN ORIGINALITY REPORT CARD (MATCHING REFERENCE SCREENSHOT) -->
   <aside class="turnitin-card">
-    <div class="t-doc-name">{{ $report->filename }}</div>
+    <div class="t-doc-name">
+      {{ $report->filename }}
+      <div style="font-size:0.75rem;font-weight:400;color:#6b7280;margin-top:4px;">
+        Diperiksa pada: {{ $report->created_at->timezone('Asia/Jakarta')->format('d M Y, H:i') }} WIB
+      </div>
+    </div>
     <div class="t-section-label">ORIGINALITY &amp; AI REPORT</div>
 
     <div class="t-metrics-row">
@@ -829,6 +834,7 @@
     $reportMeta = [
       'title' => $report->title,
       'filename' => $report->filename,
+      'checkedAt' => $report->created_at->timezone('Asia/Jakarta')->format('d M Y, H:i') . ' WIB',
       'type' => $report->type,
       'overall' => $report->overall_ai_score,
       'fullAi' => $report->ai_pure_score,
@@ -845,13 +851,19 @@
     const pageW = doc.internal.pageSize.getWidth();
     let y = 20;
 
-    // Header filename
+    // Header filename + check timestamp
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(14);
     doc.setTextColor(17, 24, 39);
     const titleLines = doc.splitTextToSize(REPORT_META.filename || REPORT_META.title, pageW - 30);
     doc.text(titleLines, 15, y);
-    y += titleLines.length * 6.5 + 4;
+    y += titleLines.length * 6.5 + 1;
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8.5);
+    doc.setTextColor(107, 114, 128);
+    doc.text(`Diperiksa pada: ${REPORT_META.checkedAt || ''}`, 15, y);
+    y += 5;
 
     doc.setDrawColor(156, 163, 175);
     doc.line(15, y, pageW - 15, y);

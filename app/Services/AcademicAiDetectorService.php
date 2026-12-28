@@ -79,6 +79,18 @@ class AcademicAiDetectorService
         '/^therefore[, ]/i', '/^nevertheless[, ]/i', '/^in conclusion[, ]/i', '/^overall[, ]/i',
     ];
 
+    // Layer 1A (sloptotal): High-frequency structural n-grams common in Indonesian LLM academic writing
+    private const AI_STRUCTURAL_NGRAMS_ID = [
+        'merupakan salah satu', 'digunakan untuk', 'bertujuan untuk', 'sehingga dapat',
+        'berdasarkan hasil analisis', 'dalam menjalankan', 'sesuai dengan', 'secara bertahap',
+        'secara menyeluruh', 'secara berkelanjutan', 'secara efektif', 'secara terarah',
+        'dapat disimpulkan bahwa', 'dapat digunakan untuk', 'dapat membantu', 'memiliki peran',
+        'berperan dalam', 'diharapkan dapat', 'melalui pendekatan', 'melalui pengembangan',
+        'sebagai dasar dalam', 'sebagai bentuk', 'dalam situasi seperti itu', 'dalam rangka',
+        'mengidentifikasi kekuatan', 'efisiensi operasional', 'pengambilan keputusan',
+        'keunggulan kompetitif', 'sumber daya manusia', 'kegiatan operasional',
+    ];
+
     public function analyze(string $text): array
     {
         $words = $this->tokenizeWords($text);
@@ -211,7 +223,7 @@ class AcademicAiDetectorService
                 $reasons[] = 'Pola listicle **Judul:** Penjelasan';
             }
 
-            // 5. AI-Humanizer Forensics (from indicators-id-en.md)
+            // 5. AI-Humanizer Forensics (ksanyok/TextHumanize reverse fingerprints + indicators-id-en.md)
             $matchedHum = $this->findMatchedPhrases($lower, self::HUMANIZER_MARKERS);
             $hasRhetQ = (bool) preg_match('/\?\s+[A-Z][^?.!]{3,40}\./', $para);
             $hasSemiChain = substr_count($para, ';') >= 2;
@@ -232,14 +244,60 @@ class AcademicAiDetectorService
                 $reasons[] = 'Anomali zero-cliché + rantai titik-koma simetris';
             }
 
-            // 6. False-Positive Guardrail: empirical field observation with 0 AI clichés/humanizer tells
+            // 6. Layer 1A (pablocaeg/sloptotal): Compression ratio, MATTR lexical diversity, structural n-grams
+            $matchedNgrams = $this->findMatchedPhrases($lower, self::AI_STRUCTURAL_NGRAMS_ID);
+            if (count($matchedNgrams) >= 3) {
+                $pts = min(28, count($matchedNgrams) * 7);
+                $score += $pts;
+                $weights[1] += $pts;
+                $reasons[] = 'Pola n-gram struktural AI (' . count($matchedNgrams) . 'x): "' . implode('", "', array_slice($matchedNgrams, 0, 2)) . '"';
+            } elseif (count($matchedNgrams) === 2 && $wCount <= 70) {
+                $score += 12;
+                $weights[1] += 12;
+                $reasons[] = 'Kepadatan n-gram struktural AI: "' . implode('", "', $matchedNgrams) . '"';
+            }
+
+            if ($wCount >= 45 && function_exists('gzcompress')) {
+                $compRatio = $this->compressionRatio($lower);
+                if ($compRatio < 0.46) {
+                    $score += 18;
+                    $weights[3] += 18;
+                    $reasons[] = 'Redundansi kompresi tinggi / repetitif (ratio=' . number_format($compRatio, 2) . ')';
+                } elseif ($compRatio < 0.52 && $wCount >= 70) {
+                    $score += 10;
+                    $weights[3] += 10;
+                }
+            }
+
+            $mattr = $this->movingAverageTtr($pWords, 40);
+            if ($wCount >= 40 && $mattr < 0.64) {
+                $score += 14;
+                $weights[3] += 14;
+                $reasons[] = 'Keragaman kosakata rendah (MATTR=' . number_format($mattr, 2) . ')';
+            }
+
+            // 7. Layer 1B (lynote-ai/ai-text-detector): Parallel list morphology & sentence-starter symmetry
+            if ($this->hasParallelVerbList($para)) {
+                $score += 22;
+                $weights[4] += 22;
+                $reasons[] = 'Struktur daftar paralel simetris khas AI (awalan kata kerja seragam)';
+            }
+
+            if ($this->hasRepetitiveSentenceStarters($sentences)) {
+                $score += 14;
+                $weights[4] += 14;
+                $reasons[] = 'Pengulangan pola pembuka kalimat seragam antar-kalimat';
+            }
+
+            // 8. False-Positive Guardrail: empirical field observation with 0 AI clichés/humanizer tells
             if (
                 count($matchedPhrases) === 0
                 && count($matchedHum) === 0
+                && count($matchedNgrams) < 2
                 && $buzzRate < 1.5
-                && preg_match('/\b(wawancara|observasi|responden|bapak|ibu|tanggal|di pt|di cv|di ud|di desa|di kelurahan)\b/i', $lower)
+                && preg_match('/\b(wawancara|observasi|responden|bapak|ibu|tanggal|di pt|di cv|di ud|di desa|di kelurahan|gudang)\b/i', $lower)
             ) {
-                $score = max(5, $score - 12);
+                $score = max(5, $score - 16);
             }
 
             $score = max(0, min(98, (int) round($score)));
@@ -388,5 +446,78 @@ class AcademicAiDetectorService
             $sumSq += ($v - $mean) ** 2;
         }
         return sqrt($sumSq / $n) / $mean;
+    }
+
+    private function compressionRatio(string $text): float
+    {
+        $rawLen = strlen($text);
+        if ($rawLen === 0) {
+            return 1.0;
+        }
+        $compressed = @gzcompress($text, 6);
+        if ($compressed === false) {
+            return 1.0;
+        }
+        return strlen($compressed) / $rawLen;
+    }
+
+    private function movingAverageTtr(array $words, int $window = 40): float
+    {
+        $n = count($words);
+        if ($n === 0) {
+            return 1.0;
+        }
+        if ($n <= $window) {
+            return count(array_unique($words)) / $n;
+        }
+        $sum = 0.0;
+        $steps = $n - $window + 1;
+        for ($i = 0; $i < $steps; $i++) {
+            $slice = array_slice($words, $i, $window);
+            $sum += count(array_unique($slice)) / $window;
+        }
+        return $sum / $steps;
+    }
+
+    private function hasParallelVerbList(string $para): bool
+    {
+        // Detect 3+ numbered/bulleted items starting with identical Indonesian morphological prefixes (Me-/Pe-/Ber-)
+        if (preg_match_all('/(?:^|\s)(?:\d+\.|[a-z]\.|[•\-])\s+([A-Z][a-z]{4,})/u', $para, $m) && count($m[1]) >= 3) {
+            $prefixes = [];
+            foreach ($m[1] as $word) {
+                $lw = mb_strtolower($word, 'UTF-8');
+                if (preg_match('/^(meng|meny|mem|men|me|peng|peny|pem|pen|ber|ter)/', $lw, $pm)) {
+                    $root = substr($pm[1], 0, 2);
+                    $prefixes[$root] = ($prefixes[$root] ?? 0) + 1;
+                }
+            }
+            foreach ($prefixes as $cnt) {
+                if ($cnt >= 3) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private function hasRepetitiveSentenceStarters(array $sentences): bool
+    {
+        if (count($sentences) < 4) {
+            return false;
+        }
+        $starters = [];
+        foreach ($sentences as $s) {
+            $w = $this->tokenizeWords($s);
+            if (!empty($w)) {
+                $first = $w[0];
+                $starters[$first] = ($starters[$first] ?? 0) + 1;
+            }
+        }
+        foreach ($starters as $cnt) {
+            if ($cnt >= 3 && ($cnt / count($sentences)) >= 0.5) {
+                return true;
+            }
+        }
+        return false;
     }
 }
