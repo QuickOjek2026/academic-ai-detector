@@ -644,8 +644,12 @@
 
   function classifyPdfTextSpan(lineText) {
     const clean = normalizeForMatch(lineText);
-    if (clean.length < 4) return 'skip';
+    if (clean.length < 12) return 'skip';
 
+    const words = clean.split(' ').filter(Boolean);
+    if (words.length < 3) return 'skip';
+
+    // 1. Exact consecutive substring match inside a flagged paragraph
     let matched = null;
     for (const p of normParagraphs) {
       if (p.level !== 'none' && p.norm.includes(clean)) {
@@ -655,16 +659,16 @@
     }
     if (matched) return matched.sourceId === 2 ? 'humanizer' : 'full_ai';
 
-    const tokens = clean.split(' ').filter(t => t.length >= 4);
-    if (tokens.length >= 3) {
+    // 2. Consecutive N-gram match (handles PDF line-wrap hyphens/spacing WITHOUT bag-of-words false positives)
+    const gramSize = words.length >= 5 ? 5 : 4;
+    if (words.length >= gramSize) {
       for (const p of normParagraphs) {
         if (p.level === 'none') continue;
-        let hits = 0;
-        for (const t of tokens) {
-          if (p.norm.includes(t)) hits++;
-        }
-        if (hits / tokens.length >= 0.72) {
-          return p.sourceId === 2 ? 'humanizer' : 'full_ai';
+        for (let i = 0; i <= words.length - gramSize; i++) {
+          const ngram = words.slice(i, i + gramSize).join(' ');
+          if (ngram.length >= 18 && p.norm.includes(ngram)) {
+            return p.sourceId === 2 ? 'humanizer' : 'full_ai';
+          }
         }
       }
     }

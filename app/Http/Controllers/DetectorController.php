@@ -126,7 +126,7 @@ class DetectorController extends Controller
                 $meta = $candidate->engines_result[0] ?? null;
                 if (
                     is_array($meta)
-                    && ($meta['calc_version'] ?? '') === 'word_v3'
+                    && ($meta['calc_version'] ?? '') === 'word_v4'
                     && ($meta['content_hash'] ?? '') === $docContentHash
                     && is_array($candidate->paragraphs_result)
                 ) {
@@ -288,7 +288,7 @@ class DetectorController extends Controller
                     'status' => $layer2Status === 'live' ? 'live' : 'active',
                     'score' => $overallScore,
                     'note' => $forensicSummary ?: 'Lapisan 1 lokal aktif.',
-                    'calc_version' => 'word_v3',
+                    'calc_version' => 'word_v4',
                     'content_hash' => $docContentHash,
                     'total_words' => $totalWords,
                     'full_ai_words' => $fullAiWords,
